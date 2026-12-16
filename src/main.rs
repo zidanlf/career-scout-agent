@@ -25,8 +25,8 @@ async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
     info!("Background scheduler loop started. Direct scan every {}s, proxy scan every 600s, Indeed scan every 4h...", config.scan_interval_seconds);
 
     loop {
-        // Run database cleanup at the start of each cycle
-        if let Err(e) = db.clean_old_jobs(30).await {
+        // Run database cleanup at the start of each cycle (keep 90 days of history)
+        if let Err(e) = db.clean_old_jobs(90).await {
             error!("Database cleanup error: {}", e);
         }
 
@@ -61,25 +61,30 @@ async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
                                     Ok(jobs) => {
                                         let mut sent = 0;
                                         for job in jobs {
-                                            if !db.check_job_processed(&job.hash, user_id).await.unwrap_or(false) {
-                                                let _ = db.log_processed_job(&job.hash, user_id).await;
-                                                if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                                                    let text = format_job_notification(&job);
-                                                    if let Err(e) = bot.send_message(ChatId(user_id), text)
-                                                        .parse_mode(ParseMode::Html)
-                                                        .link_preview_options(LinkPreviewOptions {
-                                                            is_disabled: true,
-                                                            url: None,
-                                                            prefer_small_media: false,
-                                                            prefer_large_media: false,
-                                                            show_above_text: false,
-                                                        })
-                                                        .await 
-                                                    {
-                                                        error!("Failed to send RSS notification to {}: {}", user_id, e);
-                                                    } else {
-                                                        sent += 1;
+                                            match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
+                                                Ok(true) => {
+                                                    if job_matches_filters(&job.title, &keywords, &banned_keywords) {
+                                                        let text = format_job_notification(&job);
+                                                        if let Err(e) = bot.send_message(ChatId(user_id), text)
+                                                            .parse_mode(ParseMode::Html)
+                                                            .link_preview_options(LinkPreviewOptions {
+                                                                is_disabled: true,
+                                                                url: None,
+                                                                prefer_small_media: false,
+                                                                prefer_large_media: false,
+                                                                show_above_text: false,
+                                                            })
+                                                            .await
+                                                        {
+                                                            error!("Failed to send RSS notification to {}: {}", user_id, e);
+                                                        } else {
+                                                            sent += 1;
+                                                        }
                                                     }
+                                                }
+                                                Ok(false) => {}
+                                                Err(e) => {
+                                                    error!("Database error claiming RSS job {} for {}: {}", job.hash, user_id, e);
                                                 }
                                             }
                                         }
@@ -127,25 +132,30 @@ async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
                                                     scanned_proxy = true;
                                                 }
                                                 for job in jobs {
-                                                    if !db.check_job_processed(&job.hash, user_id).await.unwrap_or(false) {
-                                                        let _ = db.log_processed_job(&job.hash, user_id).await;
-                                                        if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                                                            let text = format_job_notification(&job);
-                                                            if let Err(e) = bot.send_message(ChatId(user_id), text)
-                                                                .parse_mode(ParseMode::Html)
-                                                                .link_preview_options(LinkPreviewOptions {
-                                                                    is_disabled: true,
-                                                                    url: None,
-                                                                    prefer_small_media: false,
-                                                                    prefer_large_media: false,
-                                                                    show_above_text: false,
-                                                                })
-                                                                .await 
-                                                            {
-                                                                error!("Failed to send URL notification to {}: {}", user_id, e);
-                                                            } else {
-                                                                sent += 1;
+                                                    match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
+                                                        Ok(true) => {
+                                                            if job_matches_filters(&job.title, &keywords, &banned_keywords) {
+                                                                let text = format_job_notification(&job);
+                                                                if let Err(e) = bot.send_message(ChatId(user_id), text)
+                                                                    .parse_mode(ParseMode::Html)
+                                                                    .link_preview_options(LinkPreviewOptions {
+                                                                        is_disabled: true,
+                                                                        url: None,
+                                                                        prefer_small_media: false,
+                                                                        prefer_large_media: false,
+                                                                        show_above_text: false,
+                                                                    })
+                                                                    .await
+                                                                {
+                                                                    error!("Failed to send URL notification to {}: {}", user_id, e);
+                                                                } else {
+                                                                    sent += 1;
+                                                                }
                                                             }
+                                                        }
+                                                        Ok(false) => {}
+                                                        Err(e) => {
+                                                            error!("Database error claiming URL job {} for {}: {}", job.hash, user_id, e);
                                                         }
                                                     }
                                                 }
@@ -203,8 +213,8 @@ async fn main() {
         }
     };
 
-    // Run database cleanup on startup
-    let _ = db.clean_old_jobs(30).await;
+    // Run database cleanup on startup (keep 90 days of history)
+    let _ = db.clean_old_jobs(90).await;
 
     let bot = Bot::new(&config.bot_token);
 

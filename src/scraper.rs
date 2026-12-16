@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use log::{info, warn, error};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 use regex::Regex;
@@ -17,15 +18,180 @@ pub struct ScrapedJob {
     pub link: String,
     pub description: String,
     pub hash: String,
+    pub legacy_hash: Option<String>,
     pub platform: String,
+}
+
+impl ScrapedJob {
+    fn new(
+        title: String,
+        company: String,
+        location: String,
+        link: String,
+        description: String,
+        platform: &str,
+        explicit_id: Option<&str>,
+        legacy_source_link: Option<&str>,
+    ) -> Self {
+        let (hash, legacy_hash) = compute_job_hashes(
+            platform,
+            legacy_source_link.unwrap_or(&link),
+            explicit_id,
+        );
+        Self {
+            title,
+            company,
+            location,
+            link,
+            description,
+            hash,
+            legacy_hash,
+            platform: platform.to_string(),
+        }
+    }
 }
 
 const INVALID_TITLES: &[&str] = &["load more", "show more", "see all jobs", "next", "previous"];
 
+fn md5_hex(input: &str) -> String {
+    let digest = md5::compute(input.as_bytes());
+    format!("{:x}", digest)
+}
+
+/// Legacy URL-only hash (strip query string and trailing slash).
+/// Kept for backward-compatible lookups against previously stored `processed_jobs` rows.
 pub fn generate_job_hash(link: &str) -> String {
     let clean_link = link.split('?').next().unwrap_or("").trim_end_matches('/').to_lowercase();
-    let digest = md5::compute(clean_link.as_bytes());
-    format!("{:x}", digest)
+    md5_hex(&clean_link)
+}
+
+fn is_colliding_indeed_url(link: &str) -> bool {
+    if let Ok(parsed) = Url::parse(link) {
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        let path = parsed.path().trim_end_matches('/').to_lowercase();
+        host.contains("indeed")
+            && matches!(path.as_str(), "/rc/clk" | "/pagead/clk" | "/viewjob" | "/clk")
+    } else {
+        false
+    }
+}
+
+fn extract_query_param(link: &str, keys: &[&str]) -> Option<String> {
+    let parsed = Url::parse(link).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if keys.iter().any(|target| k.eq_ignore_ascii_case(target)) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn canonical_job_key(platform: &str, link: &str, explicit_id: Option<&str>) -> Option<String> {
+    let effective_platform = match platform {
+        "rss" | "unknown" | "" => detect_platform(link),
+        other => other.to_lowercase(),
+    };
+
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if effective_platform != "unknown" && !effective_platform.is_empty() {
+            return Some(format!("{}:{}", effective_platform, id.to_lowercase()));
+        }
+    }
+
+    let path = Url::parse(link)
+        .map(|u| u.path().trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| link.split('?').next().unwrap_or("").trim_end_matches('/').to_string());
+
+    match effective_platform.as_str() {
+        "jobstreet" => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| Regex::new(r"(?i)/job/(\d+)").unwrap());
+            re.captures(&path).map(|c| format!("jobstreet:{}", &c[1]))
+        }
+        "linkedin" => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(r"(?i)/jobs/view/(?:[^/]+/)?(?:[^/]*-)?(\d{5,})(?:/|$)").unwrap()
+            });
+            re.captures(&path).map(|c| format!("linkedin:{}", &c[1]))
+        }
+        "indeed" => {
+            if let Some(jk) = extract_query_param(link, &["jk", "vjk"]) {
+                return Some(format!("indeed:{}", jk.to_lowercase()));
+            }
+            if is_colliding_indeed_url(link) {
+                let no_frag = link.split('#').next().unwrap_or(link).trim().to_lowercase();
+                return Some(format!("indeed:url:{}", no_frag));
+            }
+            if !path.is_empty() {
+                Some(format!("indeed:{}", path.to_lowercase()))
+            } else {
+                None
+            }
+        }
+        "kalibrr" => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| Regex::new(r"(?i)/jobs/(\d+)").unwrap());
+            re.captures(&path).map(|c| format!("kalibrr:{}", &c[1]))
+        }
+        "glints" => {
+            static UUID_RE: OnceLock<Regex> = OnceLock::new();
+            let uuid_re = UUID_RE.get_or_init(|| {
+                Regex::new(r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+                    .unwrap()
+            });
+            if let Some(c) = uuid_re.captures(&path) {
+                return Some(format!("glints:{}", c[1].to_lowercase()));
+            }
+            static SEG_RE: OnceLock<Regex> = OnceLock::new();
+            let seg_re = SEG_RE.get_or_init(|| Regex::new(r"(?i)/opportunities/jobs/(.+)").unwrap());
+            seg_re.captures(&path).and_then(|c| {
+                c[1].split('/')
+                    .rfind(|seg| !seg.trim().is_empty())
+                    .map(|seg| format!("glints:{}", seg.to_lowercase()))
+            })
+        }
+        "kitalulus" => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| Regex::new(r"(?i)/lowongan/detail/([^/?#]+)").unwrap());
+            re.captures(&path)
+                .map(|c| format!("kitalulus:{}", c[1].to_lowercase()))
+        }
+        "loker" => {
+            if !path.is_empty() {
+                Some(format!("loker:{}", path.to_lowercase()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute `(canonical_hash, optional_legacy_hash)` for a job.
+/// `legacy_hash` is returned only when it differs from `canonical_hash` and is safe to look up
+/// (excluding colliding Indeed redirect paths like `/rc/clk` and `/pagead/clk`).
+pub fn compute_job_hashes(
+    platform: &str,
+    link: &str,
+    explicit_id: Option<&str>,
+) -> (String, Option<String>) {
+    let legacy = generate_job_hash(link);
+    let canonical = match canonical_job_key(platform, link, explicit_id) {
+        Some(key) => md5_hex(&key),
+        None => legacy.clone(),
+    };
+
+    let legacy_opt = if canonical != legacy && !is_colliding_indeed_url(link) {
+        Some(legacy)
+    } else {
+        None
+    };
+
+    (canonical, legacy_opt)
 }
 
 pub fn is_valid_title(title: &str) -> bool {
@@ -121,20 +287,23 @@ async fn fetch_page(url: &str) -> Option<String> {
     }
 }
 
-fn deduplicate_by_link(jobs: Vec<ScrapedJob>) -> Vec<ScrapedJob> {
-    let mut link_map = std::collections::HashMap::new();
+fn job_richness_score(job: &ScrapedJob) -> (u8, u8, usize) {
+    let has_company = u8::from(!job.company.is_empty() && job.company != "Unknown Company");
+    let has_location = u8::from(!job.location.is_empty());
+    (has_company, has_location, job.title.len())
+}
+
+fn deduplicate_jobs(jobs: Vec<ScrapedJob>) -> Vec<ScrapedJob> {
+    let mut job_map: std::collections::HashMap<String, ScrapedJob> = std::collections::HashMap::new();
     for job in jobs {
-        let clean_link = job.link.split('?').next().unwrap_or("").trim_end_matches('/').to_lowercase();
-        if let Some(existing) = link_map.get(&clean_link) {
-            let existing_job: &ScrapedJob = existing;
-            if job.title.len() > existing_job.title.len() {
-                link_map.insert(clean_link, job);
+        match job_map.get(&job.hash) {
+            Some(existing) if job_richness_score(&job) <= job_richness_score(existing) => {}
+            _ => {
+                job_map.insert(job.hash.clone(), job);
             }
-        } else {
-            link_map.insert(clean_link, job);
         }
     }
-    link_map.into_values().collect()
+    job_map.into_values().collect()
 }
 
 // ============== EXTRACTION HELPERS ==============
@@ -278,15 +447,16 @@ fn parse_json_ld_jobs(fragment: &Html, base_origin: &str, platform: &str) -> Vec
             }
             let description = clean_description(job_data.get("description").and_then(|d| d.as_str()).unwrap_or(""));
 
-            jobs.push(ScrapedJob {
+            jobs.push(ScrapedJob::new(
                 title,
                 company,
-                location: json_ld_location(job_data),
-                hash: generate_job_hash(&link),
+                json_ld_location(job_data),
                 link,
                 description,
-                platform: platform.to_string(),
-            });
+                platform,
+                None,
+                None,
+            ));
         }
     }
 
@@ -331,18 +501,19 @@ fn parse_linkedin(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "linkedin".to_string(),
-        });
+            "".to_string(),
+            "linkedin",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
@@ -353,7 +524,7 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
     // Strategy 1: JSON-LD
     let jobs = parse_json_ld_jobs(&fragment, &base_origin, "jobstreet");
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     let mut jobs = Vec::new();
@@ -397,7 +568,11 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
                         })
                         .unwrap_or_default();
 
-                    let job_id = job_data.get("id").or_else(|| job_data.get("jobId")).and_then(|i| i.as_str()).unwrap_or("");
+                    let job_id = match job_data.get("id").or_else(|| job_data.get("jobId")) {
+                        Some(Value::Number(n)) => n.to_string(),
+                        Some(Value::String(s)) => s.clone(),
+                        _ => String::new(),
+                    };
                     let mut link = job_data.get("listingUrl").or_else(|| job_data.get("url")).and_then(|u| u.as_str()).unwrap_or("").to_string();
                     if link.is_empty() && !job_id.is_empty() {
                         link = format!("{}/id/job/{}", base_origin, job_id);
@@ -409,23 +584,25 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
                         continue;
                     }
                     let teaser = job_data.get("teaser").and_then(|t| t.as_str()).unwrap_or("");
+                    let explicit_id = (!job_id.is_empty()).then_some(job_id.as_str());
 
-                    jobs.push(ScrapedJob {
+                    jobs.push(ScrapedJob::new(
                         title,
                         company,
                         location,
-                        hash: generate_job_hash(&link),
                         link,
-                        description: truncate_text(teaser, 500),
-                        platform: "jobstreet".to_string(),
-                    });
+                        truncate_text(teaser, 500),
+                        "jobstreet",
+                        explicit_id,
+                        None,
+                    ));
                 }
             }
         }
     }
 
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     // Strategy 3: Job cards. Each card carries data-automation attributes for
@@ -454,19 +631,20 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
         let company = select_first_text(&card, &company_selector).unwrap_or_else(|| "Unknown Company".to_string());
         let location = select_all_text(&card, &location_selector);
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "jobstreet".to_string(),
-        });
+            "".to_string(),
+            "jobstreet",
+            None,
+            None,
+        ));
     }
 
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     // Strategy 4: Bare job links (last resort, no card context for company/location)
@@ -485,18 +663,19 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
-            company: "Unknown Company".to_string(),
-            location: "".to_string(),
-            hash: generate_job_hash(&link),
+            "Unknown Company".to_string(),
+            "".to_string(),
             link,
-            description: "".to_string(),
-            platform: "jobstreet".to_string(),
-        });
+            "".to_string(),
+            "jobstreet",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
@@ -506,6 +685,7 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
     let link_selector = Selector::parse("a.jcs-JobTitle, h3.jobTitle a").unwrap();
     let company_selector = Selector::parse("[data-testid=\"company-name\"]").unwrap();
     let loc_selector = Selector::parse("[data-testid=\"text-location\"]").unwrap();
+    let jk_selector = Selector::parse("[data-jk]").unwrap();
 
     let base_origin = if base_url.contains("id.indeed.com") { "https://id.indeed.com" } else { "https://www.indeed.com" };
 
@@ -520,10 +700,24 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let mut link = link_elem.value().attr("href").unwrap_or("").to_string();
-        if !link.is_empty() && !link.starts_with("http") {
-            link = format!("{}{}", base_origin, link);
+        let mut raw_link = link_elem.value().attr("href").unwrap_or("").to_string();
+        if !raw_link.is_empty() && !raw_link.starts_with("http") {
+            raw_link = format!("{}{}", base_origin, raw_link);
         }
+
+        let jk = link_elem.value().attr("data-jk")
+            .or_else(|| card.value().attr("data-jk"))
+            .or_else(|| card.select(&jk_selector).next().and_then(|el| el.value().attr("data-jk")))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_query_param(&raw_link, &["jk", "vjk"]));
+
+        let link = if let Some(ref id) = jk {
+            format!("{}/viewjob?jk={}", base_origin, id)
+        } else {
+            raw_link.clone()
+        };
+
         if link.is_empty() {
             continue;
         }
@@ -535,18 +729,20 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
 
         let location = select_first_text(&card, &loc_selector).unwrap_or_default();
 
-        jobs.push(ScrapedJob {
+        let legacy_src = if raw_link.is_empty() { None } else { Some(raw_link.as_str()) };
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "indeed".to_string(),
-        });
+            "".to_string(),
+            "indeed",
+            jk.as_deref(),
+            legacy_src,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_loker_id_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
@@ -583,18 +779,19 @@ fn parse_loker_id_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
         let company = select_first_text(&card, &comp_selector).unwrap_or_else(|| "Unknown Company".to_string());
         let location = select_first_text(&card, &loc_selector).unwrap_or_default();
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "loker".to_string(),
-        });
+            "".to_string(),
+            "loker",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_kitalulus_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
@@ -632,18 +829,19 @@ fn parse_kitalulus_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
 
         let location = select_first_text(&card, &loc_selector).unwrap_or_default();
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "kitalulus".to_string(),
-        });
+            "".to_string(),
+            "kitalulus",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
@@ -652,7 +850,7 @@ fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     // Strategy 1: JSON-LD
     let jobs = parse_json_ld_jobs(&fragment, "https://www.kalibrr.com", "kalibrr");
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     let mut jobs = Vec::new();
@@ -701,22 +899,23 @@ fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
                         None
                     };
 
-                    jobs.push(ScrapedJob {
+                    jobs.push(ScrapedJob::new(
                         title,
                         company,
-                        location: with_work_tag(location, work_tag),
-                        hash: generate_job_hash(&link),
+                        with_work_tag(location, work_tag),
                         link,
-                        description: clean_description(job_data.get("description").and_then(|d| d.as_str()).unwrap_or("")),
-                        platform: "kalibrr".to_string(),
-                    });
+                        clean_description(job_data.get("description").and_then(|d| d.as_str()).unwrap_or("")),
+                        "kalibrr",
+                        Some(job_id.as_str()),
+                        None,
+                    ));
                 }
             }
         }
     }
 
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     // Strategy 3: Direct CSS
@@ -741,19 +940,20 @@ fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             }
             seen_links.insert(link.clone());
 
-            jobs.push(ScrapedJob {
+            jobs.push(ScrapedJob::new(
                 title,
-                company: "Unknown Company".to_string(),
-                location: "".to_string(),
-                hash: generate_job_hash(&link),
+                "Unknown Company".to_string(),
+                "".to_string(),
                 link,
-                description: "".to_string(),
-                platform: "kalibrr".to_string(),
-            });
+                "".to_string(),
+                "kalibrr",
+                None,
+                None,
+            ));
         }
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 /// Build a Glints location such as "Kebon Jeruk, Jakarta Barat (Remote)"
@@ -797,7 +997,7 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     // Strategy 1: JSON-LD
     let jobs = parse_json_ld_jobs(&fragment, "https://glints.com", "glints");
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     let mut jobs = Vec::new();
@@ -832,7 +1032,11 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
                 }
                 let company_obj = job_data.get("company");
                 let company = company_obj.and_then(|c| c.get("name")).and_then(|n| n.as_str()).unwrap_or("Unknown Company").trim().to_string();
-                let job_id = job_data.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                let job_id = match job_data.get("id") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
                 let mut link = job_data.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
                 if link.is_empty() && !job_id.is_empty() {
                     link = format!("https://glints.com/id/opportunities/jobs/{}", job_id);
@@ -843,22 +1047,24 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
                 if link.is_empty() {
                     continue;
                 }
+                let explicit_id = (!job_id.is_empty()).then_some(job_id.as_str());
 
-                jobs.push(ScrapedJob {
+                jobs.push(ScrapedJob::new(
                     title,
                     company,
-                    location: glints_location(&job_data),
-                    hash: generate_job_hash(&link),
+                    glints_location(&job_data),
                     link,
-                    description: clean_description(job_data.get("description").and_then(|d| d.as_str()).unwrap_or("")),
-                    platform: "glints".to_string(),
-                });
+                    clean_description(job_data.get("description").and_then(|d| d.as_str()).unwrap_or("")),
+                    "glints",
+                    explicit_id,
+                    None,
+                ));
             }
         }
     }
 
     if !jobs.is_empty() {
-        return deduplicate_by_link(jobs);
+        return deduplicate_jobs(jobs);
     }
 
     // Strategy 3: Card Selection
@@ -890,18 +1096,19 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
         }
         seen_links.insert(link.clone());
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
-            company: "Unknown Company".to_string(),
-            location: "".to_string(),
-            hash: generate_job_hash(&link),
+            "Unknown Company".to_string(),
+            "".to_string(),
             link,
-            description: "".to_string(),
-            platform: "glints".to_string(),
-        });
+            "".to_string(),
+            "glints",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 fn parse_generic(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
@@ -936,18 +1143,19 @@ fn parse_generic(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
         let company = select_first_text(&card, &company_selector).unwrap_or_else(|| "Unknown Company".to_string());
         let location = select_first_text(&card, &location_selector).unwrap_or_default();
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             location,
-            hash: generate_job_hash(&link),
             link,
-            description: "".to_string(),
-            platform: "unknown".to_string(),
-        });
+            "".to_string(),
+            "unknown",
+            None,
+            None,
+        ));
     }
 
-    deduplicate_by_link(jobs)
+    deduplicate_jobs(jobs)
 }
 
 // ============== PROXY DETECTION ==============
@@ -1189,17 +1397,18 @@ pub async fn parse_rss_jobs(rss_url: &str) -> Result<Vec<ScrapedJob>, String> {
 
         let truncated_desc = clean_description(&description);
 
-        jobs.push(ScrapedJob {
+        jobs.push(ScrapedJob::new(
             title,
             company,
             // RSS feeds have no standard location field
-            location: "".to_string(),
-            hash: generate_job_hash(&link),
+            "".to_string(),
             link,
-            description: truncated_desc,
-            platform: "rss".to_string(),
-        });
+            truncated_desc,
+            "rss",
+            None,
+            None,
+        ));
     }
 
-    Ok(deduplicate_by_link(jobs))
+    Ok(deduplicate_jobs(jobs))
 }

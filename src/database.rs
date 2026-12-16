@@ -1,5 +1,9 @@
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool, Row};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    Row, SqlitePool,
+};
 use std::path::Path;
+use std::time::Duration;
 use log::{info, debug};
 
 #[derive(sqlx::FromRow, Debug, Clone)]
@@ -31,11 +35,15 @@ impl Database {
         let db_dir = Path::new("data");
         tokio::fs::create_dir_all(db_dir).await.ok();
         let db_path = db_dir.join("scout.db");
-        let db_url = format!("sqlite://{}", db_path.to_string_lossy());
-        
+        let options = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(10));
+
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(&db_url)
+            .connect_with(options)
             .await?;
             
         // Create tables
@@ -76,14 +84,16 @@ impl Database {
         ).execute(&pool).await?;
 
         // Migration: add created_at column if missing
-        if let Err(_) = sqlx::query("ALTER TABLE processed_jobs ADD COLUMN created_at TIMESTAMP").execute(&pool).await {
-            // Already exists or other error
-        } else {
-            let _ = sqlx::query("UPDATE processed_jobs SET created_at = found_at WHERE created_at IS NULL")
-                .execute(&pool)
-                .await;
+        if sqlx::query("ALTER TABLE processed_jobs ADD COLUMN created_at TIMESTAMP")
+            .execute(&pool)
+            .await
+            .is_ok()
+        {
             info!("Migrated: added 'created_at' column to processed_jobs table");
         }
+        let _ = sqlx::query("UPDATE processed_jobs SET created_at = found_at WHERE created_at IS NULL")
+            .execute(&pool)
+            .await;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS monitored_urls (
@@ -249,23 +259,49 @@ impl Database {
 
     // ============== JOB OPERATIONS ==============
 
-    pub async fn check_job_processed(&self, job_hash: &str, user_id: i64) -> Result<bool, sqlx::Error> {
-        let row = sqlx::query("SELECT 1 FROM processed_jobs WHERE job_hash = ? AND user_id = ?")
-            .bind(job_hash)
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.is_some())
-    }
+    /// Atomically claims a job for `user_id` if neither its canonical `job_hash`
+    /// nor its `legacy_hash` has been processed before.
+    ///
+    /// - Returns `Ok(true)` if the job is genuinely new and was recorded now.
+    /// - Returns `Ok(false)` if already processed (backfilling `job_hash` if matched via `legacy_hash`).
+    /// - Returns `Err` on DB error so callers skip sending instead of duplicating.
+    pub async fn claim_job_if_new(
+        &self,
+        job_hash: &str,
+        legacy_hash: Option<&str>,
+        user_id: i64,
+    ) -> Result<bool, sqlx::Error> {
+        if let Some(legacy) = legacy_hash.filter(|h| !h.is_empty() && *h != job_hash) {
+            let exists = sqlx::query("SELECT 1 FROM processed_jobs WHERE job_hash = ? AND user_id = ?")
+                .bind(legacy)
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+            if exists.is_some() {
+                let _ = sqlx::query(
+                    "INSERT OR IGNORE INTO processed_jobs (job_hash, user_id, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)"
+                )
+                .bind(job_hash)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await;
+                return Ok(false);
+            }
+        }
 
-    pub async fn log_processed_job(&self, job_hash: &str, user_id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query("INSERT OR IGNORE INTO processed_jobs (job_hash, user_id, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)")
-            .bind(job_hash)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        debug!("Job logged: hash={}... user={}", &job_hash[..std::cmp::min(8, job_hash.len())], user_id);
-        Ok(())
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO processed_jobs (job_hash, user_id, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)"
+        )
+        .bind(job_hash)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+
+        let inserted = res.rows_affected() > 0;
+        if inserted {
+            debug!("Job claimed: hash={}... user={}", &job_hash[..std::cmp::min(8, job_hash.len())], user_id);
+        }
+        Ok(inserted)
     }
 
     pub async fn clear_processed_jobs(&self, user_id: i64) -> Result<u64, sqlx::Error> {
@@ -292,7 +328,7 @@ impl Database {
     }
 
     pub async fn get_jobs_last_24h(&self, user_id: i64) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24)).format("%Y-%m-%dT%H:%M:%S").to_string();
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24)).format("%Y-%m-%d %H:%M:%S").to_string();
         let rows = sqlx::query(
             "SELECT job_hash, found_at 
              FROM processed_jobs 

@@ -178,7 +178,7 @@ async fn answer(
                 /status - System status\n\
                 /report - 24h summary\n\
                 /clearjobs - Reset job history (re-discover all jobs)",
-                user.first_name
+                escape_html(&user.first_name)
             );
 
             bot.send_message(msg.chat.id, welcome)
@@ -200,7 +200,7 @@ async fn answer(
 
             bot.send_message(
                 msg.chat.id,
-                format!("RSS feed URL configured:\n<code>{}</code>", url_trimmed)
+                format!("RSS feed URL configured:\n<code>{}</code>", escape_html(url_trimmed))
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -245,7 +245,7 @@ async fn answer(
 
             bot.send_message(
                 msg.chat.id,
-                format!("<b>Keywords Updated</b>\n\n<pre>Keywords : {}</pre>\n\nOnly jobs matching these keywords will be notified.", kws.join(", "))
+                format!("<b>Keywords Updated</b>\n\n<pre>Keywords : {}</pre>\n\nOnly jobs matching these keywords will be notified.", escape_html(&kws.join(", ")))
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -258,7 +258,7 @@ async fn answer(
                     } else {
                         bot.send_message(
                             msg.chat.id,
-                            format!("<b>Your Keywords</b>\n\n<pre>{}</pre>", kws.join(", "))
+                            format!("<b>Your Keywords</b>\n\n<pre>{}</pre>", escape_html(&kws.join(", ")))
                         )
                         .parse_mode(ParseMode::Html)
                         .await?;
@@ -305,7 +305,7 @@ async fn answer(
 
             bot.send_message(
                 msg.chat.id,
-                format!("<b>Banned Keywords Updated</b>\n\n<pre>Banned Keywords : {}</pre>\n\nJobs with titles containing these keywords will be excluded.", kws.join(", "))
+                format!("<b>Banned Keywords Updated</b>\n\n<pre>Banned Keywords : {}</pre>\n\nJobs with titles containing these keywords will be excluded.", escape_html(&kws.join(", ")))
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -318,7 +318,7 @@ async fn answer(
                     } else {
                         bot.send_message(
                             msg.chat.id,
-                            format!("<b>Your Banned Keywords</b>\n\n<pre>{}</pre>", kws.join(", "))
+                            format!("<b>Your Banned Keywords</b>\n\n<pre>{}</pre>", escape_html(&kws.join(", ")))
                         )
                         .parse_mode(ParseMode::Html)
                         .await?;
@@ -362,8 +362,8 @@ async fn answer(
                 - Monitored URLs: {}",
                 scan_status,
                 rss_status,
-                kw_display,
-                banned_display,
+                escape_html(&kw_display),
+                escape_html(&banned_display),
                 db_stats.get("users").unwrap_or(&0),
                 db_stats.get("processed_jobs").unwrap_or(&0),
                 db_stats.get("monitored_urls").unwrap_or(&0)
@@ -403,40 +403,78 @@ async fn answer(
 
             bot.send_message(msg.chat.id, "Scanning RSS feed for jobs. Please wait...").await?;
 
+            let keywords = db.get_user_keywords(user_id).await.unwrap_or_default();
+            let banned_keywords = db.get_user_banned_keywords(user_id).await.unwrap_or_default();
+
             match parse_rss_jobs(&rss_url).await {
                 Ok(jobs) => {
                     if jobs.is_empty() {
-                        bot.send_message(msg.chat.id, "No new jobs found in the last 24 hours.").await?;
+                        bot.send_message(msg.chat.id, "No jobs found in the RSS feed.").await?;
                         return Ok(());
                     }
 
-                    bot.send_message(msg.chat.id, format!("Found {} new job(s). Sending notifications...", jobs.len())).await?;
-
+                    let total_scraped = jobs.len();
                     let mut sent = 0;
+                    let mut already_processed = 0;
+                    let mut filtered = 0;
+                    let mut errors = 0;
+
                     for job in jobs {
-                        if !db.check_job_processed(&job.hash, user_id).await.unwrap_or(false) {
-                            if let Ok(_) = db.log_processed_job(&job.hash, user_id).await {
-                                let mut enriched_job = job.clone();
-                                if enriched_job.platform.is_empty() {
-                                    enriched_job.platform = "rss".to_string();
-                                }
-                                let text = format_job_notification(&enriched_job);
-                                bot.send_message(msg.chat.id, text)
-                                    .parse_mode(ParseMode::Html)
-                                    .link_preview_options(LinkPreviewOptions {
-                                        is_disabled: true,
-                                        url: None,
-                                        prefer_small_media: false,
-                                        prefer_large_media: false,
-                                        show_above_text: false,
-                                    })
-                                    .await?;
+                        match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
+                            Ok(false) => {
+                                already_processed += 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                error!("Database error claiming RSS job {}: {}", job.hash, e);
+                                errors += 1;
+                                continue;
+                            }
+                            Ok(true) => {}
+                        }
+
+                        if job_matches_filters(&job.title, &keywords, &banned_keywords) {
+                            let mut enriched_job = job.clone();
+                            if enriched_job.platform.is_empty() {
+                                enriched_job.platform = "rss".to_string();
+                            }
+                            let text = format_job_notification(&enriched_job);
+                            if let Err(e) = bot.send_message(msg.chat.id, text)
+                                .parse_mode(ParseMode::Html)
+                                .link_preview_options(LinkPreviewOptions {
+                                    is_disabled: true,
+                                    url: None,
+                                    prefer_small_media: false,
+                                    prefer_large_media: false,
+                                    show_above_text: false,
+                                })
+                                .await
+                            {
+                                error!("Failed to send RSS notification: {}", e);
+                                errors += 1;
+                            } else {
                                 sent += 1;
                             }
+                        } else {
+                            filtered += 1;
                         }
                     }
 
-                    bot.send_message(msg.chat.id, format!("Scan complete. {} new job(s) notified.", sent)).await?;
+                    let mut summary = format!(
+                        "<b>RSS Scan Complete</b>\n\n\
+                        Jobs scraped: {}\n\
+                        New jobs sent: {}\n\
+                        Filtered (keywords): {}\n\
+                        Already processed: {}\n",
+                        total_scraped, sent, filtered, already_processed
+                    );
+                    if errors > 0 {
+                        summary.push_str(&format!("Errors: {}\n", errors));
+                    }
+
+                    bot.send_message(msg.chat.id, summary)
+                        .parse_mode(ParseMode::Html)
+                        .await?;
                 }
                 Err(err) => {
                     error!("Error scanning RSS: {}", err);
@@ -474,7 +512,7 @@ async fn answer(
                         URL   : {}\
                         </pre>\n\
                         All your monitored URLs will be scanned every minute when it's your turn.",
-                        new_id, tag, url
+                        new_id, escape_html(&tag), escape_html(url)
                     );
                     bot.send_message(msg.chat.id, confirm)
                         .parse_mode(ParseMode::Html)
@@ -521,12 +559,19 @@ async fn answer(
                         }
                         total_scraped += jobs.len();
                         for job in jobs {
-                            if db.check_job_processed(&job.hash, user_id).await.unwrap_or(false) {
-                                already_processed += 1;
-                                continue;
+                            match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
+                                Ok(false) => {
+                                    already_processed += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    error!("Database error claiming job {}: {}", job.hash, e);
+                                    errors += 1;
+                                    continue;
+                                }
+                                Ok(true) => {}
                             }
 
-                            let _ = db.log_processed_job(&job.hash, user_id).await;
                             if job_matches_filters(&job.title, &keywords, &banned_keywords) {
                                 let text = format_job_notification(&job);
                                 if let Err(e) = bot.send_message(msg.chat.id, text)
@@ -617,7 +662,7 @@ async fn answer(
                             "\nID    : <code>{}</code>\n\
                             TAG   : <code>{}</code>\n\
                             URL   : {}",
-                            u.id, u.label, u.url
+                            u.id, escape_html(&u.label), escape_html(&u.url)
                         ));
                     }
                     bot.send_message(msg.chat.id, lines.join("\n"))
