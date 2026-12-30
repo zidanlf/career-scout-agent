@@ -1,12 +1,25 @@
 use teloxide::prelude::*;
 use teloxide::utils::command::BotCommands;
 use teloxide::types::{ParseMode, LinkPreviewOptions};
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use tokio::time::{sleep, Duration};
 use log::{info, warn, error};
 
 use crate::config::Config;
 use crate::database::Database;
-use crate::scraper::{scrape_job_listings, parse_rss_jobs, ScrapedJob};
+use crate::scraper::{scrape_job_listings, parse_rss_jobs, normalize_url, ScrapedJob};
+
+const TELEGRAM_SEND_DELAY_MS: u64 = 500;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchStats {
+    pub sent: usize,
+    pub already_processed: usize,
+    pub filtered: usize,
+    pub errors: usize,
+}
 
 #[derive(BotCommands, Clone)]
 #[command(rename_rule = "lowercase", description = "These commands are supported:")]
@@ -105,8 +118,110 @@ pub fn job_matches_filters(title: &str, keywords: &[String], banned_keywords: &[
     true
 }
 
-pub fn job_matches_keywords(title: &str, keywords: &[String]) -> bool {
-    job_matches_filters(title, keywords, &[])
+/// Core job delivery pipeline: atomically claims new jobs, applies user filters,
+/// sends notifications via `send_fn`, and rolls back the DB claim if delivery fails
+/// so jobs are never silently lost on Telegram errors or 429 rate limits.
+pub async fn deliver_jobs<F, Fut>(
+    db: &Database,
+    user_id: i64,
+    jobs: &[ScrapedJob],
+    keywords: &[String],
+    banned_keywords: &[String],
+    default_platform: Option<&str>,
+    send_delay: Duration,
+    mut send_fn: F,
+) -> DispatchStats
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut stats = DispatchStats::default();
+
+    for job in jobs {
+        match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
+            Ok(false) => {
+                stats.already_processed += 1;
+                continue;
+            }
+            Err(e) => {
+                error!("Database error claiming job {} for {}: {}", job.hash, user_id, e);
+                stats.errors += 1;
+                continue;
+            }
+            Ok(true) => {}
+        }
+
+        if !job_matches_filters(&job.title, keywords, banned_keywords) {
+            stats.filtered += 1;
+            continue;
+        }
+
+        let text = if job.platform.is_empty() {
+            if let Some(fallback) = default_platform {
+                let mut enriched = job.clone();
+                enriched.platform = fallback.to_string();
+                format_job_notification(&enriched)
+            } else {
+                format_job_notification(job)
+            }
+        } else {
+            format_job_notification(job)
+        };
+
+        if let Err(e) = send_fn(text).await {
+            error!("Failed to send job notification to {}: {}", user_id, e);
+            if let Err(unclaim_err) = db.unclaim_job(&job.hash, user_id).await {
+                error!("Failed to rollback claim for job {} (user {}): {}", job.hash, user_id, unclaim_err);
+            }
+            stats.errors += 1;
+        } else {
+            stats.sent += 1;
+        }
+
+        if !send_delay.is_zero() {
+            sleep(send_delay).await;
+        }
+    }
+
+    stats
+}
+
+pub async fn dispatch_jobs_to_user(
+    bot: &Bot,
+    db: &Database,
+    user_id: i64,
+    jobs: &[ScrapedJob],
+    keywords: &[String],
+    banned_keywords: &[String],
+    default_platform: Option<&str>,
+) -> DispatchStats {
+    deliver_jobs(
+        db,
+        user_id,
+        jobs,
+        keywords,
+        banned_keywords,
+        default_platform,
+        Duration::from_millis(TELEGRAM_SEND_DELAY_MS),
+        |text| {
+            let bot = bot.clone();
+            async move {
+                bot.send_message(ChatId(user_id), text)
+                    .parse_mode(ParseMode::Html)
+                    .link_preview_options(LinkPreviewOptions {
+                        is_disabled: true,
+                        url: None,
+                        prefer_small_media: false,
+                        prefer_large_media: false,
+                        show_above_text: false,
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        },
+    )
+    .await
 }
 
 pub async fn start_bot(bot: Bot, db: Database, config: Arc<Config>) {
@@ -135,8 +250,7 @@ async fn answer(
     };
 
     // Authorization Whitelist check
-    let authorized = user_id == config.zidan_id || user_id == config.partner_id;
-    if !authorized {
+    if !config.is_authorized(user_id) {
         warn!("Unauthorized access attempt by: {}", user_id);
         return Ok(());
     }
@@ -414,51 +528,16 @@ async fn answer(
                     }
 
                     let total_scraped = jobs.len();
-                    let mut sent = 0;
-                    let mut already_processed = 0;
-                    let mut filtered = 0;
-                    let mut errors = 0;
-
-                    for job in jobs {
-                        match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
-                            Ok(false) => {
-                                already_processed += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                error!("Database error claiming RSS job {}: {}", job.hash, e);
-                                errors += 1;
-                                continue;
-                            }
-                            Ok(true) => {}
-                        }
-
-                        if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                            let mut enriched_job = job.clone();
-                            if enriched_job.platform.is_empty() {
-                                enriched_job.platform = "rss".to_string();
-                            }
-                            let text = format_job_notification(&enriched_job);
-                            if let Err(e) = bot.send_message(msg.chat.id, text)
-                                .parse_mode(ParseMode::Html)
-                                .link_preview_options(LinkPreviewOptions {
-                                    is_disabled: true,
-                                    url: None,
-                                    prefer_small_media: false,
-                                    prefer_large_media: false,
-                                    show_above_text: false,
-                                })
-                                .await
-                            {
-                                error!("Failed to send RSS notification: {}", e);
-                                errors += 1;
-                            } else {
-                                sent += 1;
-                            }
-                        } else {
-                            filtered += 1;
-                        }
-                    }
+                    let stats = dispatch_jobs_to_user(
+                        &bot,
+                        &db,
+                        user_id,
+                        &jobs,
+                        &keywords,
+                        &banned_keywords,
+                        Some("rss"),
+                    )
+                    .await;
 
                     let mut summary = format!(
                         "<b>RSS Scan Complete</b>\n\n\
@@ -466,10 +545,10 @@ async fn answer(
                         New jobs sent: {}\n\
                         Filtered (keywords): {}\n\
                         Already processed: {}\n",
-                        total_scraped, sent, filtered, already_processed
+                        total_scraped, stats.sent, stats.filtered, stats.already_processed
                     );
-                    if errors > 0 {
-                        summary.push_str(&format!("Errors: {}\n", errors));
+                    if stats.errors > 0 {
+                        summary.push_str(&format!("Errors: {}\n", stats.errors));
                     }
 
                     bot.send_message(msg.chat.id, summary)
@@ -545,56 +624,51 @@ async fn answer(
             let banned_keywords = db.get_user_banned_keywords(user_id).await.unwrap_or_default();
             let proxy_key = config.scrapingant_api_key.as_deref();
             let zenrows_key = config.zenrows_api_key.as_deref();
-            let mut total_scraped = 0;
-            let mut new_sent = 0;
-            let mut already_processed = 0;
-            let mut filtered = 0;
-            let mut errors = 0;
 
+            // Deduplicate normalized URLs for this user so identical URLs are only scraped once
+            let mut grouped: Vec<(String, Vec<i64>)> = Vec::new();
+            let mut index_by_url: HashMap<String, usize> = HashMap::new();
             for url_data in urls {
-                match scrape_job_listings(&url_data.url, proxy_key, zenrows_key).await {
-                    jobs => {
-                        if jobs.is_empty() {
-                            continue;
-                        }
-                        total_scraped += jobs.len();
-                        for job in jobs {
-                            match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
-                                Ok(false) => {
-                                    already_processed += 1;
-                                    continue;
-                                }
-                                Err(e) => {
-                                    error!("Database error claiming job {}: {}", job.hash, e);
-                                    errors += 1;
-                                    continue;
-                                }
-                                Ok(true) => {}
-                            }
+                let norm = normalize_url(&url_data.url);
+                if let Some(&idx) = index_by_url.get(&norm) {
+                    grouped[idx].1.push(url_data.id);
+                } else {
+                    index_by_url.insert(norm.clone(), grouped.len());
+                    grouped.push((norm, vec![url_data.id]));
+                }
+            }
 
-                            if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                                let text = format_job_notification(&job);
-                                if let Err(e) = bot.send_message(msg.chat.id, text)
-                                    .parse_mode(ParseMode::Html)
-                                    .link_preview_options(LinkPreviewOptions {
-                                        is_disabled: true,
-                                        url: None,
-                                        prefer_small_media: false,
-                                        prefer_large_media: false,
-                                        show_above_text: false,
-                                    })
-                                    .await 
-                                {
-                                    error!("Failed to send job notification: {}", e);
-                                    errors += 1;
-                                } else {
-                                    new_sent += 1;
-                                }
-                            } else {
-                                filtered += 1;
-                            }
-                        }
-                    }
+            let mut total_scraped = 0;
+            let mut total_stats = DispatchStats::default();
+            let total_groups = grouped.len();
+
+            for (idx, (norm_url, url_ids)) in grouped.into_iter().enumerate() {
+                let jobs = scrape_job_listings(&norm_url, proxy_key, zenrows_key).await;
+                let now_ts = chrono::Utc::now().timestamp();
+                if let Err(e) = db.mark_urls_scraped(&url_ids, now_ts).await {
+                    error!("Failed to persist last_scraped_at for {}: {}", norm_url, e);
+                }
+
+                if !jobs.is_empty() {
+                    total_scraped += jobs.len();
+                    let stats = dispatch_jobs_to_user(
+                        &bot,
+                        &db,
+                        user_id,
+                        &jobs,
+                        &keywords,
+                        &banned_keywords,
+                        None,
+                    )
+                    .await;
+                    total_stats.sent += stats.sent;
+                    total_stats.already_processed += stats.already_processed;
+                    total_stats.filtered += stats.filtered;
+                    total_stats.errors += stats.errors;
+                }
+
+                if idx + 1 < total_groups {
+                    sleep(Duration::from_secs(2)).await;
                 }
             }
 
@@ -604,10 +678,10 @@ async fn answer(
                 New jobs sent: {}\n\
                 Filtered (keywords): {}\n\
                 Already processed: {}\n",
-                total_scraped, new_sent, filtered, already_processed
+                total_scraped, total_stats.sent, total_stats.filtered, total_stats.already_processed
             );
-            if errors > 0 {
-                summary.push_str(&format!("Errors: {}\n", errors));
+            if total_stats.errors > 0 {
+                summary.push_str(&format!("Errors: {}\n", total_stats.errors));
             }
 
             bot.send_message(msg.chat.id, summary)

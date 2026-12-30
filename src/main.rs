@@ -3,31 +3,136 @@ mod database;
 mod scraper;
 mod bot;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::{ParseMode, LinkPreviewOptions};
 use log::{info, error};
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 
 use crate::config::Config;
-use crate::database::Database;
-use crate::bot::{start_bot, format_job_notification, job_matches_filters};
-use crate::scraper::{scrape_job_listings, parse_rss_jobs, needs_proxy, is_indeed};
+use crate::database::{Database, DbMonitoredUrl, DbUser};
+use crate::bot::{start_bot, dispatch_jobs_to_user};
+use crate::scraper::{scrape_job_listings, parse_rss_jobs, needs_proxy, is_indeed, normalize_url};
+
+const PROXY_SCAN_INTERVAL_SECS: i64 = 600; // 10 minutes for Jobstreet/Glints (ScrapingAnt)
+const INDEED_SCAN_INTERVAL_SECS: i64 = 4 * 3600; // 4 hours for Indeed (ZenRows)
+const CLEANUP_INTERVAL_SECS: u64 = 24 * 3600; // Once per day
+
+#[derive(Debug, Clone)]
+struct ActiveUserContext {
+    name: String,
+    keywords: Vec<String>,
+    banned_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupedMonitoredUrl {
+    normalized_url: String,
+    url_ids: Vec<i64>,
+    user_ids: Vec<i64>,
+    latest_scraped_at: Option<i64>,
+}
+
+fn required_url_interval_secs(normalized_url: &str) -> i64 {
+    if is_indeed(normalized_url) {
+        INDEED_SCAN_INTERVAL_SECS
+    } else if needs_proxy(normalized_url) {
+        PROXY_SCAN_INTERVAL_SECS
+    } else {
+        0
+    }
+}
+
+fn is_url_due(last_scraped_at: Option<i64>, now_ts: i64, min_interval_secs: i64) -> bool {
+    if min_interval_secs <= 0 {
+        return true;
+    }
+    match last_scraped_at {
+        None => true,
+        Some(ts) => now_ts.saturating_sub(ts) >= min_interval_secs,
+    }
+}
+
+fn group_monitored_urls(
+    urls: Vec<DbMonitoredUrl>,
+    active_user_ids: &HashSet<i64>,
+) -> Vec<GroupedMonitoredUrl> {
+    let mut groups: Vec<GroupedMonitoredUrl> = Vec::new();
+    let mut index_by_url: HashMap<String, usize> = HashMap::new();
+
+    for entry in urls {
+        if !active_user_ids.contains(&entry.user_id) {
+            continue;
+        }
+        let norm = normalize_url(&entry.url);
+        if let Some(&idx) = index_by_url.get(&norm) {
+            let group = &mut groups[idx];
+            group.url_ids.push(entry.id);
+            if !group.user_ids.contains(&entry.user_id) {
+                group.user_ids.push(entry.user_id);
+            }
+            group.latest_scraped_at = match (group.latest_scraped_at, entry.last_scraped_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        } else {
+            index_by_url.insert(norm.clone(), groups.len());
+            groups.push(GroupedMonitoredUrl {
+                normalized_url: norm,
+                url_ids: vec![entry.id],
+                user_ids: vec![entry.user_id],
+                latest_scraped_at: entry.last_scraped_at,
+            });
+        }
+    }
+
+    groups
+}
+
+fn group_rss_urls(active_users: &[DbUser]) -> Vec<(String, Vec<i64>)> {
+    let mut groups: Vec<(String, Vec<i64>)> = Vec::new();
+    let mut index_by_url: HashMap<String, usize> = HashMap::new();
+
+    for user in active_users {
+        let Some(raw_rss) = user.rss_url.as_deref() else {
+            continue;
+        };
+        let rss = raw_rss.trim();
+        if rss.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = index_by_url.get(rss) {
+            if !groups[idx].1.contains(&user.telegram_id) {
+                groups[idx].1.push(user.telegram_id);
+            }
+        } else {
+            index_by_url.insert(rss.to_string(), groups.len());
+            groups.push((rss.to_string(), vec![user.telegram_id]));
+        }
+    }
+
+    groups
+}
 
 async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
-    let mut scan_index = 0;
     let interval = Duration::from_secs(config.scan_interval_seconds);
-    let proxy_interval = Duration::from_secs(600); // 10 minutes for Jobstreet/Glints (ScrapingAnt)
-    let indeed_interval = Duration::from_secs(4 * 3600); // 4 hours for Indeed (ZenRows: ~180 scans/month < 5000 credits)
-    let mut last_proxy_scans: std::collections::HashMap<i64, tokio::time::Instant> = std::collections::HashMap::new();
-    let mut last_indeed_scans: std::collections::HashMap<i64, tokio::time::Instant> = std::collections::HashMap::new();
+    let cleanup_interval = Duration::from_secs(CLEANUP_INTERVAL_SECS);
+    let mut last_cleanup = Instant::now();
 
-    info!("Background scheduler loop started. Direct scan every {}s, proxy scan every 600s, Indeed scan every 4h...", config.scan_interval_seconds);
+    info!(
+        "Background scheduler loop started. Direct scan every {}s, proxy scan every {}s, Indeed scan every {}s...",
+        config.scan_interval_seconds, PROXY_SCAN_INTERVAL_SECS, INDEED_SCAN_INTERVAL_SECS
+    );
 
     loop {
-        // Run database cleanup at the start of each cycle (keep 90 days of history)
-        if let Err(e) = db.clean_old_jobs(90).await {
-            error!("Database cleanup error: {}", e);
+        // Run database cleanup once per day (startup already cleans once)
+        if last_cleanup.elapsed() >= cleanup_interval {
+            if let Err(e) = db.clean_old_jobs(90).await {
+                error!("Database cleanup error: {}", e);
+            }
+            last_cleanup = Instant::now();
         }
 
         match db.get_all_users().await {
@@ -35,150 +140,121 @@ async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
                 if all_users.is_empty() {
                     info!("No registered users, skipping scan cycle.");
                 } else {
-                    let active_users: Vec<_> = all_users.into_iter()
+                    let active_users: Vec<DbUser> = all_users
+                        .into_iter()
                         .filter(|u| u.active != 0)
                         .collect();
 
                     if active_users.is_empty() {
                         info!("No active users, skipping scan cycle.");
                     } else {
-                        scan_index = scan_index % active_users.len();
-                        let user = &active_users[scan_index];
-                        let user_id = user.telegram_id;
-                        let user_name = user.name.as_deref().unwrap_or("Unknown");
-                        let keywords = db.get_user_keywords(user_id).await.unwrap_or_default();
-                        let banned_keywords = db.get_user_banned_keywords(user_id).await.unwrap_or_default();
+                        let active_user_ids: HashSet<i64> = active_users
+                            .iter()
+                            .map(|u| u.telegram_id)
+                            .collect();
 
-                        info!(
-                            "--- Scanning for {} (ID: {}, turn: {}/{}, keywords: {:?}, banned: {:?}) ---",
-                            user_name, user_id, scan_index + 1, active_users.len(), keywords, banned_keywords
-                        );
+                        let user_contexts: HashMap<i64, ActiveUserContext> = active_users
+                            .iter()
+                            .map(|u| {
+                                (
+                                    u.telegram_id,
+                                    ActiveUserContext {
+                                        name: u.name.clone().unwrap_or_else(|| "Unknown".to_string()),
+                                        keywords: u.parsed_keywords(),
+                                        banned_keywords: u.parsed_banned_keywords(),
+                                    },
+                                )
+                            })
+                            .collect();
 
-                        // 1. RSS Scan
-                        if let Some(rss_url) = &user.rss_url {
-                            if !rss_url.trim().is_empty() {
-                                match parse_rss_jobs(rss_url).await {
-                                    Ok(jobs) => {
-                                        let mut sent = 0;
-                                        for job in jobs {
-                                            match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
-                                                Ok(true) => {
-                                                    if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                                                        let text = format_job_notification(&job);
-                                                        if let Err(e) = bot.send_message(ChatId(user_id), text)
-                                                            .parse_mode(ParseMode::Html)
-                                                            .link_preview_options(LinkPreviewOptions {
-                                                                is_disabled: true,
-                                                                url: None,
-                                                                prefer_small_media: false,
-                                                                prefer_large_media: false,
-                                                                show_above_text: false,
-                                                            })
-                                                            .await
-                                                        {
-                                                            error!("Failed to send RSS notification to {}: {}", user_id, e);
-                                                        } else {
-                                                            sent += 1;
-                                                        }
-                                                    }
-                                                }
-                                                Ok(false) => {}
-                                                Err(e) => {
-                                                    error!("Database error claiming RSS job {} for {}: {}", job.hash, user_id, e);
-                                                }
-                                            }
+                        // 1. Deduplicated RSS Scan across active users
+                        let rss_groups = group_rss_urls(&active_users);
+                        let rss_group_count = rss_groups.len();
+                        for (idx, (rss_url, subscriber_ids)) in rss_groups.into_iter().enumerate() {
+                            match parse_rss_jobs(&rss_url).await {
+                                Ok(jobs) => {
+                                    for uid in subscriber_ids {
+                                        if let Some(ctx) = user_contexts.get(&uid) {
+                                            let stats = dispatch_jobs_to_user(
+                                                &bot,
+                                                &db,
+                                                uid,
+                                                &jobs,
+                                                &ctx.keywords,
+                                                &ctx.banned_keywords,
+                                                Some("rss"),
+                                            )
+                                            .await;
+                                            info!("RSS scan done for {}: {} notified", ctx.name, stats.sent);
                                         }
-                                        info!("RSS scan done for {}: {} notified", user_name, sent);
-                                    }
-                                    Err(e) => {
-                                        error!("RSS scan failed for {}: {}", user_name, e);
                                     }
                                 }
+                                Err(e) => {
+                                    error!("RSS scan failed for {}: {}", rss_url, e);
+                                }
+                            }
+
+                            if idx + 1 < rss_group_count {
+                                sleep(Duration::from_secs(2)).await;
                             }
                         }
 
-                        // 2. Monitored URLs Scan
-                        let should_scan_proxy = match last_proxy_scans.get(&user_id) {
-                            None => true, // First run for this user
-                            Some(last) => last.elapsed() >= proxy_interval,
-                        };
-                        let should_scan_indeed = match last_indeed_scans.get(&user_id) {
-                            None => true, // First run for this user
-                            Some(last) => last.elapsed() >= indeed_interval,
-                        };
+                        // 2. Deduplicated Monitored URLs Scan with SQLite-persisted timers
                         let proxy_key = config.scrapingant_api_key.as_deref();
                         let zenrows_key = config.zenrows_api_key.as_deref();
-                        match db.get_monitored_urls(user_id).await {
-                            Ok(urls) => {
-                                if !urls.is_empty() {
-                                    let mut sent = 0;
-                                    let mut scanned_proxy = false;
-                                    let mut scanned_indeed = false;
-                                    for url_data in urls {
-                                        // Skip Indeed if not 4 hours yet for this user
-                                        if is_indeed(&url_data.url) && !should_scan_indeed {
-                                            continue;
-                                        }
-                                        // Skip ScrapingAnt URLs if not 10 min yet for this user
-                                        if needs_proxy(&url_data.url) && !should_scan_proxy {
-                                            continue;
-                                        }
-                                        match scrape_job_listings(&url_data.url, proxy_key, zenrows_key).await {
-                                            jobs => {
-                                                if is_indeed(&url_data.url) {
-                                                    scanned_indeed = true;
-                                                }
-                                                if needs_proxy(&url_data.url) {
-                                                    scanned_proxy = true;
-                                                }
-                                                for job in jobs {
-                                                    match db.claim_job_if_new(&job.hash, job.legacy_hash.as_deref(), user_id).await {
-                                                        Ok(true) => {
-                                                            if job_matches_filters(&job.title, &keywords, &banned_keywords) {
-                                                                let text = format_job_notification(&job);
-                                                                if let Err(e) = bot.send_message(ChatId(user_id), text)
-                                                                    .parse_mode(ParseMode::Html)
-                                                                    .link_preview_options(LinkPreviewOptions {
-                                                                        is_disabled: true,
-                                                                        url: None,
-                                                                        prefer_small_media: false,
-                                                                        prefer_large_media: false,
-                                                                        show_above_text: false,
-                                                                    })
-                                                                    .await
-                                                                {
-                                                                    error!("Failed to send URL notification to {}: {}", user_id, e);
-                                                                } else {
-                                                                    sent += 1;
-                                                                }
-                                                            }
-                                                        }
-                                                        Ok(false) => {}
-                                                        Err(e) => {
-                                                            error!("Database error claiming URL job {} for {}: {}", job.hash, user_id, e);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        // Sleep to prevent aggressive scraping
+                        match db.get_all_monitored_urls().await {
+                            Ok(all_urls) => {
+                                let grouped_urls = group_monitored_urls(all_urls, &active_user_ids);
+                                let now_ts = chrono::Utc::now().timestamp();
+                                let mut scraped_any = false;
+
+                                for group in grouped_urls {
+                                    let min_interval = required_url_interval_secs(&group.normalized_url);
+                                    if !is_url_due(group.latest_scraped_at, now_ts, min_interval) {
+                                        continue;
+                                    }
+
+                                    if scraped_any {
+                                        // Sleep between actual network scrapes to prevent aggressive scraping
                                         sleep(Duration::from_secs(2)).await;
                                     }
-                                    if scanned_indeed {
-                                        last_indeed_scans.insert(user_id, tokio::time::Instant::now());
+                                    scraped_any = true;
+
+                                    let jobs = scrape_job_listings(&group.normalized_url, proxy_key, zenrows_key).await;
+                                    let scraped_ts = chrono::Utc::now().timestamp();
+                                    if let Err(e) = db.mark_urls_scraped(&group.url_ids, scraped_ts).await {
+                                        error!("Failed to persist last_scraped_at for {}: {}", group.normalized_url, e);
                                     }
-                                    if scanned_proxy {
-                                        last_proxy_scans.insert(user_id, tokio::time::Instant::now());
+
+                                    let mut total_sent_for_url = 0;
+                                    for uid in &group.user_ids {
+                                        if let Some(ctx) = user_contexts.get(uid) {
+                                            let stats = dispatch_jobs_to_user(
+                                                &bot,
+                                                &db,
+                                                *uid,
+                                                &jobs,
+                                                &ctx.keywords,
+                                                &ctx.banned_keywords,
+                                                None,
+                                            )
+                                            .await;
+                                            total_sent_for_url += stats.sent;
+                                        }
                                     }
-                                    info!("Monitored URLs scan done for {}: {} notified", user_name, sent);
+
+                                    info!(
+                                        "Monitored URL done ({} subscriber(s)): {} -> {} notified",
+                                        group.user_ids.len(),
+                                        group.normalized_url,
+                                        total_sent_for_url
+                                    );
                                 }
                             }
                             Err(e) => {
-                                error!("Failed to fetch monitored URLs for {}: {}", user_name, e);
+                                error!("Failed to fetch monitored URLs: {}", e);
                             }
                         }
-
-                        scan_index += 1;
                     }
                 }
             }
@@ -194,11 +270,10 @@ async fn scheduled_scan_loop(bot: Bot, db: Database, config: Arc<Config>) {
 
 #[tokio::main]
 async fn main() {
-    // Initialize logging
-    unsafe {
-        std::env::set_var("RUST_LOG", "info");
-    }
-    env_logger::init();
+    dotenvy::dotenv().ok();
+
+    // Initialize logging safely, honoring RUST_LOG if set
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     info!("==================================================");
     info!("Career Scout Agent (Rust Edition) Starting...");

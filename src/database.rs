@@ -16,6 +16,27 @@ pub struct DbUser {
     pub active: i32,
 }
 
+impl DbUser {
+    pub fn parsed_keywords(&self) -> Vec<String> {
+        parse_keyword_list(self.keywords.as_deref())
+    }
+
+    pub fn parsed_banned_keywords(&self) -> Vec<String> {
+        parse_keyword_list(self.banned_keywords.as_deref())
+    }
+}
+
+pub fn parse_keyword_list(raw: Option<&str>) -> Vec<String> {
+    match raw {
+        Some(s) => s
+            .split(',')
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 #[derive(sqlx::FromRow, Debug, Clone)]
 pub struct DbMonitoredUrl {
     pub id: i64,
@@ -23,6 +44,7 @@ pub struct DbMonitoredUrl {
     pub url: String,
     pub label: String,
     pub created_at: Option<String>,
+    pub last_scraped_at: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -32,11 +54,17 @@ pub struct Database {
 
 impl Database {
     pub async fn init() -> Result<Self, sqlx::Error> {
-        let db_dir = Path::new("data");
-        tokio::fs::create_dir_all(db_dir).await.ok();
-        let db_path = db_dir.join("scout.db");
+        Self::init_with_path(Path::new("data/scout.db")).await
+    }
+
+    pub async fn init_with_path(db_path: &Path) -> Result<Self, sqlx::Error> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await.ok();
+            }
+        }
         let options = SqliteConnectOptions::new()
-            .filename(&db_path)
+            .filename(db_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(10));
@@ -101,9 +129,19 @@ impl Database {
                 user_id INTEGER REFERENCES users(telegram_id) ON DELETE CASCADE,
                 url TEXT NOT NULL,
                 label TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                last_scraped_at INTEGER
             )"
         ).execute(&pool).await?;
+
+        // Migration: add last_scraped_at column if missing
+        if sqlx::query("ALTER TABLE monitored_urls ADD COLUMN last_scraped_at INTEGER")
+            .execute(&pool)
+            .await
+            .is_ok()
+        {
+            info!("Migrated: added 'last_scraped_at' column to monitored_urls table");
+        }
 
         info!("Database initialized successfully");
         Ok(Database { pool })
@@ -147,16 +185,9 @@ impl Database {
             .bind(telegram_id)
             .fetch_optional(&self.pool)
             .await?;
-        
-        let kw_str = match row.and_then(|r| r.get::<Option<String>, _>("keywords")) {
-            Some(s) => s,
-            None => return Ok(vec![]),
-        };
-        
-        Ok(kw_str.split(',')
-            .map(|k| k.trim().to_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect())
+
+        let kw_str = row.and_then(|r| r.get::<Option<String>, _>("keywords"));
+        Ok(parse_keyword_list(kw_str.as_deref()))
     }
 
     pub async fn update_keywords(&self, telegram_id: i64, keywords_str: &str) -> Result<(), sqlx::Error> {
@@ -175,16 +206,9 @@ impl Database {
             .bind(telegram_id)
             .fetch_optional(&self.pool)
             .await?;
-        
-        let kw_str = match row.and_then(|r| r.get::<Option<String>, _>("banned_keywords")) {
-            Some(s) => s,
-            None => return Ok(vec![]),
-        };
-        
-        Ok(kw_str.split(',')
-            .map(|k| k.trim().to_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect())
+
+        let kw_str = row.and_then(|r| r.get::<Option<String>, _>("banned_keywords"));
+        Ok(parse_keyword_list(kw_str.as_deref()))
     }
 
     pub async fn update_banned_keywords(&self, telegram_id: i64, keywords_str: &str) -> Result<(), sqlx::Error> {
@@ -304,6 +328,22 @@ impl Database {
         Ok(inserted)
     }
 
+    /// Releases a previously claimed job so it can be retried on a later scan
+    /// (for example when Telegram notification delivery fails).
+    pub async fn unclaim_job(&self, job_hash: &str, user_id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM processed_jobs WHERE job_hash = ? AND user_id = ?")
+            .bind(job_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        debug!(
+            "Job unclaimed for retry: hash={}... user={}",
+            &job_hash[..std::cmp::min(8, job_hash.len())],
+            user_id
+        );
+        Ok(())
+    }
+
     pub async fn clear_processed_jobs(&self, user_id: i64) -> Result<u64, sqlx::Error> {
         let res = sqlx::query("DELETE FROM processed_jobs WHERE user_id = ?")
             .bind(user_id)
@@ -389,7 +429,7 @@ impl Database {
 
     pub async fn get_monitored_urls(&self, user_id: i64) -> Result<Vec<DbMonitoredUrl>, sqlx::Error> {
         let rows = sqlx::query_as::<_, DbMonitoredUrl>(
-            "SELECT id, user_id, url, label, created_at FROM monitored_urls WHERE user_id = ?"
+            "SELECT id, user_id, url, label, created_at, last_scraped_at FROM monitored_urls WHERE user_id = ?"
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -399,11 +439,27 @@ impl Database {
 
     pub async fn get_all_monitored_urls(&self) -> Result<Vec<DbMonitoredUrl>, sqlx::Error> {
         let rows = sqlx::query_as::<_, DbMonitoredUrl>(
-            "SELECT id, user_id, url, label, created_at FROM monitored_urls"
+            "SELECT id, user_id, url, label, created_at, last_scraped_at FROM monitored_urls"
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn mark_urls_scraped(&self, url_ids: &[i64], timestamp: i64) -> Result<(), sqlx::Error> {
+        if url_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for &id in url_ids {
+            sqlx::query("UPDATE monitored_urls SET last_scraped_at = ? WHERE id = ?")
+                .bind(timestamp)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn delete_monitored_url(&self, user_id: i64, url_id: i64) -> Result<bool, sqlx::Error> {

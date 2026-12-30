@@ -53,6 +53,20 @@ impl ScrapedJob {
 
 const INVALID_TITLES: &[&str] = &["load more", "show more", "see all jobs", "next", "previous"];
 
+macro_rules! selector {
+    ($css:expr) => {{
+        static SEL: OnceLock<Selector> = OnceLock::new();
+        SEL.get_or_init(|| Selector::parse($css).expect("valid CSS selector"))
+    }};
+}
+
+macro_rules! regex {
+    ($pat:expr) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pat).expect("valid regex"))
+    }};
+}
+
 fn md5_hex(input: &str) -> String {
     let digest = md5::compute(input.as_bytes());
     format!("{:x}", digest)
@@ -233,20 +247,18 @@ pub fn detect_platform(url: &str) -> String {
     }
 }
 
-fn build_reqwest_client() -> Result<Client, reqwest::Error> {
-    Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
+fn http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("Failed to initialize shared HTTP client")
+    })
 }
 
 async fn fetch_page(url: &str) -> Option<String> {
-    let client = match build_reqwest_client() {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to build reqwest client: {}", e);
-            return None;
-        }
-    };
+    let client = http_client();
 
     // Note: Accept-Encoding is intentionally not set here. reqwest adds it automatically
     // (gzip/br/deflate features) and transparently decompresses the response body.
@@ -404,9 +416,9 @@ fn json_ld_location(job: &Value) -> String {
 /// (supports ItemList, a single JobPosting, or an array of JobPostings)
 fn parse_json_ld_jobs(fragment: &Html, base_origin: &str, platform: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
-    let script_selector = Selector::parse("script[type=\"application/ld+json\"]").unwrap();
+    let script_selector = selector!("script[type=\"application/ld+json\"]");
 
-    for script in fragment.select(&script_selector) {
+    for script in fragment.select(script_selector) {
         let json_text = script.text().collect::<Vec<_>>().join("");
         let data = match serde_json::from_str::<Value>(&json_text) {
             Ok(d) => d,
@@ -468,14 +480,14 @@ fn parse_json_ld_jobs(fragment: &Html, base_origin: &str, platform: &str) -> Vec
 fn parse_linkedin(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
     let fragment = Html::parse_fragment(html);
-    let card_selector = Selector::parse(".jobs-search__results-list li, .job-search-card, .base-card").unwrap();
-    let title_selector = Selector::parse(".base-search-card__title, .job-card-list__title, h3.base-search-card__title").unwrap();
-    let company_selector = Selector::parse(".base-search-card__subtitle, .job-card-container__company-name, h4.base-search-card__subtitle").unwrap();
-    let location_selector = Selector::parse(".job-search-card__location, .job-card-container__metadata-item").unwrap();
-    let link_selector = Selector::parse("a.base-card__full-link, a[href*='/jobs/']").unwrap();
+    let card_selector = selector!(".jobs-search__results-list li, .job-search-card, .base-card");
+    let title_selector = selector!(".base-search-card__title, .job-card-list__title, h3.base-search-card__title");
+    let company_selector = selector!(".base-search-card__subtitle, .job-card-container__company-name, h4.base-search-card__subtitle");
+    let location_selector = selector!(".job-search-card__location, .job-card-container__metadata-item");
+    let link_selector = selector!("a.base-card__full-link, a[href*='/jobs/']");
 
-    for card in fragment.select(&card_selector) {
-        let title = card.select(&title_selector)
+    for card in fragment.select(card_selector) {
+        let title = card.select(title_selector)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_default();
@@ -484,14 +496,14 @@ fn parse_linkedin(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = card.select(&company_selector)
+        let company = card.select(company_selector)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_else(|| "Unknown Company".to_string());
 
-        let location = select_first_text(&card, &location_selector).unwrap_or_default();
+        let location = select_first_text(&card, location_selector).unwrap_or_default();
 
-        let link = card.select(&link_selector)
+        let link = card.select(link_selector)
             .next()
             .and_then(|el| el.value().attr("href"))
             .map(|l| l.split('?').next().unwrap_or("").to_string())
@@ -530,8 +542,8 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
 
     // Strategy 2: Next.js __NEXT_DATA__
-    let next_selector = Selector::parse("script#__NEXT_DATA__").unwrap();
-    if let Some(next_script) = fragment.select(&next_selector).next() {
+    let next_selector = selector!("script#__NEXT_DATA__");
+    if let Some(next_script) = fragment.select(next_selector).next() {
         let json_text = next_script.text().collect::<Vec<_>>().join("");
         if let Ok(next_data) = serde_json::from_str::<Value>(&json_text) {
             let props = next_data.get("props").and_then(|p| p.get("pageProps")).unwrap_or(&Value::Null);
@@ -607,20 +619,20 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
 
     // Strategy 3: Job cards. Each card carries data-automation attributes for
     // title, company and location, so read them all from the same card.
-    let card_selector = Selector::parse("article[data-automation='normalJob'], article[data-automation='premiumJob'], article[data-card-type='JobCard'], article[data-testid*='job-card']").unwrap();
-    let title_selector = Selector::parse("[data-automation='jobTitle'], h3, h2").unwrap();
-    let link_selector = Selector::parse("a[data-automation='jobTitle'], a[href*='/job/']").unwrap();
-    let company_selector = Selector::parse("[data-automation='jobCompany'], [data-automation='jobCardCompanyLink'], [data-automation='advertiser-name']").unwrap();
-    let location_selector = Selector::parse("[data-automation='jobLocation'], [data-automation='jobCardLocation']").unwrap();
+    let card_selector = selector!("article[data-automation='normalJob'], article[data-automation='premiumJob'], article[data-card-type='JobCard'], article[data-testid*='job-card']");
+    let title_selector = selector!("[data-automation='jobTitle'], h3, h2");
+    let link_selector = selector!("a[data-automation='jobTitle'], a[href*='/job/']");
+    let company_selector = selector!("[data-automation='jobCompany'], [data-automation='jobCardCompanyLink'], [data-automation='advertiser-name']");
+    let location_selector = selector!("[data-automation='jobLocation'], [data-automation='jobCardLocation']");
 
     let mut seen_links = HashSet::new();
-    for card in fragment.select(&card_selector) {
-        let title = select_first_text(&card, &title_selector).unwrap_or_default();
+    for card in fragment.select(card_selector) {
+        let title = select_first_text(&card, title_selector).unwrap_or_default();
         if !is_valid_title(&title) {
             continue;
         }
 
-        let mut link = card.select(&link_selector).next().and_then(|el| el.value().attr("href")).unwrap_or("").to_string();
+        let mut link = card.select(link_selector).next().and_then(|el| el.value().attr("href")).unwrap_or("").to_string();
         if !link.is_empty() && !link.starts_with("http") {
             link = format!("{}{}", base_origin, link);
         }
@@ -628,8 +640,8 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = select_first_text(&card, &company_selector).unwrap_or_else(|| "Unknown Company".to_string());
-        let location = select_all_text(&card, &location_selector);
+        let company = select_first_text(&card, company_selector).unwrap_or_else(|| "Unknown Company".to_string());
+        let location = select_all_text(&card, location_selector);
 
         jobs.push(ScrapedJob::new(
             title,
@@ -648,8 +660,8 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
     }
 
     // Strategy 4: Bare job links (last resort, no card context for company/location)
-    let anchor_selector = Selector::parse("a[data-automation='jobTitle'], a[href*='/id/job/'], a[href*='/job/']").unwrap();
-    for anchor in fragment.select(&anchor_selector) {
+    let anchor_selector = selector!("a[data-automation='jobTitle'], a[href*='/id/job/'], a[href*='/job/']");
+    for anchor in fragment.select(anchor_selector) {
         let title = anchor.text().collect::<Vec<_>>().join("").trim().to_string();
         if !is_valid_title(&title) {
             continue;
@@ -681,16 +693,16 @@ fn parse_jobstreet_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
 fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
     let fragment = Html::parse_fragment(html);
-    let card_selector = Selector::parse("div.cardOutline, div.job_seen_beacon").unwrap();
-    let link_selector = Selector::parse("a.jcs-JobTitle, h3.jobTitle a").unwrap();
-    let company_selector = Selector::parse("[data-testid=\"company-name\"]").unwrap();
-    let loc_selector = Selector::parse("[data-testid=\"text-location\"]").unwrap();
-    let jk_selector = Selector::parse("[data-jk]").unwrap();
+    let card_selector = selector!("div.cardOutline, div.job_seen_beacon");
+    let link_selector = selector!("a.jcs-JobTitle, h3.jobTitle a");
+    let company_selector = selector!("[data-testid=\"company-name\"]");
+    let loc_selector = selector!("[data-testid=\"text-location\"]");
+    let jk_selector = selector!("[data-jk]");
 
     let base_origin = if base_url.contains("id.indeed.com") { "https://id.indeed.com" } else { "https://www.indeed.com" };
 
-    for card in fragment.select(&card_selector) {
-        let link_elem = match card.select(&link_selector).next() {
+    for card in fragment.select(card_selector) {
+        let link_elem = match card.select(link_selector).next() {
             Some(el) => el,
             None => continue,
         };
@@ -707,7 +719,7 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
 
         let jk = link_elem.value().attr("data-jk")
             .or_else(|| card.value().attr("data-jk"))
-            .or_else(|| card.select(&jk_selector).next().and_then(|el| el.value().attr("data-jk")))
+            .or_else(|| card.select(jk_selector).next().and_then(|el| el.value().attr("data-jk")))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| extract_query_param(&raw_link, &["jk", "vjk"]));
@@ -722,12 +734,12 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = card.select(&company_selector)
+        let company = card.select(company_selector)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_else(|| "Unknown Company".to_string());
 
-        let location = select_first_text(&card, &loc_selector).unwrap_or_default();
+        let location = select_first_text(&card, loc_selector).unwrap_or_default();
 
         let legacy_src = if raw_link.is_empty() { None } else { Some(raw_link.as_str()) };
         jobs.push(ScrapedJob::new(
@@ -748,17 +760,17 @@ fn parse_indeed_html(html: &str, base_url: &str) -> Vec<ScrapedJob> {
 fn parse_loker_id_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
     let fragment = Html::parse_fragment(html);
-    let card_selector = Selector::parse("article.card").unwrap();
-    let title_selector = Selector::parse("h3").unwrap();
-    let link_selector = Selector::parse("a[href$=\".html\"]").unwrap();
+    let card_selector = selector!("article.card");
+    let title_selector = selector!("h3");
+    let link_selector = selector!("a[href$=\".html\"]");
     // Company name is the small span above the title (class changed from -500 to -600)
-    let comp_selector = Selector::parse("span.text-secondary-600, span.text-secondary-500").unwrap();
+    let comp_selector = selector!("span.text-secondary-600, span.text-secondary-500");
     // Location is the span next to the map-pin icon
-    let loc_selector = Selector::parse("span[translate='no']").unwrap();
+    let loc_selector = selector!("span[translate='no']");
 
-    for card in fragment.select(&card_selector) {
-        let title_elem = card.select(&title_selector).next();
-        let link_elem = card.select(&link_selector).next();
+    for card in fragment.select(card_selector) {
+        let title_elem = card.select(title_selector).next();
+        let link_elem = card.select(link_selector).next();
         if title_elem.is_none() || link_elem.is_none() {
             continue;
         }
@@ -776,8 +788,8 @@ fn parse_loker_id_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = select_first_text(&card, &comp_selector).unwrap_or_else(|| "Unknown Company".to_string());
-        let location = select_first_text(&card, &loc_selector).unwrap_or_default();
+        let company = select_first_text(&card, comp_selector).unwrap_or_else(|| "Unknown Company".to_string());
+        let location = select_first_text(&card, loc_selector).unwrap_or_default();
 
         jobs.push(ScrapedJob::new(
             title,
@@ -797,14 +809,14 @@ fn parse_loker_id_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
 fn parse_kitalulus_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
     let fragment = Html::parse_fragment(html);
-    let card_selector = Selector::parse("a[href*=\"/lowongan/detail/\"]").unwrap();
-    let title_selector = Selector::parse("h3").unwrap();
-    let comp_selector = Selector::parse("p.text-neutral-700.truncate").unwrap();
+    let card_selector = selector!("a[href*=\"/lowongan/detail/\"]");
+    let title_selector = selector!("h3");
+    let comp_selector = selector!("p.text-neutral-700.truncate");
     // First detail row (next to the map-pin icon) holds the location
-    let loc_selector = Selector::parse("p.text-neutral-800.text-xs").unwrap();
+    let loc_selector = selector!("p.text-neutral-800.text-xs");
 
-    for card in fragment.select(&card_selector) {
-        let title_elem = match card.select(&title_selector).next() {
+    for card in fragment.select(card_selector) {
+        let title_elem = match card.select(title_selector).next() {
             Some(el) => el,
             None => continue,
         };
@@ -822,12 +834,12 @@ fn parse_kitalulus_html(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = card.select(&comp_selector)
+        let company = card.select(comp_selector)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_else(|| "Unknown Company".to_string());
 
-        let location = select_first_text(&card, &loc_selector).unwrap_or_default();
+        let location = select_first_text(&card, loc_selector).unwrap_or_default();
 
         jobs.push(ScrapedJob::new(
             title,
@@ -856,8 +868,8 @@ fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
 
     // Strategy 2: Next.js __NEXT_DATA__ (props.pageProps.jobs)
-    let next_selector = Selector::parse("script#__NEXT_DATA__").unwrap();
-    if let Some(next_script) = fragment.select(&next_selector).next() {
+    let next_selector = selector!("script#__NEXT_DATA__");
+    if let Some(next_script) = fragment.select(next_selector).next() {
         let json_text = next_script.text().collect::<Vec<_>>().join("");
         if let Ok(next_data) = serde_json::from_str::<Value>(&json_text) {
             if let Some(job_list) = next_data.pointer("/props/pageProps/jobs").and_then(|j| j.as_array()) {
@@ -919,12 +931,12 @@ fn parse_kalibrr(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     }
 
     // Strategy 3: Direct CSS
-    let h2_selector = Selector::parse("h2").unwrap();
-    let link_selector = Selector::parse("a[href*=\"/jobs/\"]").unwrap();
+    let h2_selector = selector!("h2");
+    let link_selector = selector!("a[href*=\"/jobs/\"]");
     let mut seen_links = HashSet::new();
 
-    for heading in fragment.select(&h2_selector) {
-        if let Some(link_elem) = heading.select(&link_selector).next() {
+    for heading in fragment.select(h2_selector) {
+        if let Some(link_elem) = heading.select(link_selector).next() {
             let title = link_elem.text().collect::<Vec<_>>().join("").trim().to_string();
             if !is_valid_title(&title) {
                 continue;
@@ -1003,8 +1015,8 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
 
     // Strategy 2: Next.js __NEXT_DATA__
-    let next_selector = Selector::parse("script#__NEXT_DATA__").unwrap();
-    if let Some(next_script) = fragment.select(&next_selector).next() {
+    let next_selector = selector!("script#__NEXT_DATA__");
+    if let Some(next_script) = fragment.select(next_selector).next() {
         let json_text = next_script.text().collect::<Vec<_>>().join("");
         if let Ok(next_data) = serde_json::from_str::<Value>(&json_text) {
             let props = next_data.get("props").and_then(|p| p.get("pageProps")).unwrap_or(&Value::Null);
@@ -1068,18 +1080,18 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     }
 
     // Strategy 3: Card Selection
-    let link_selector = Selector::parse("a[href*='/opportunities/jobs/']").unwrap();
+    let link_selector = selector!("a[href*='/opportunities/jobs/']");
+    let title_selector = selector!("h2, h3, h4, [class*='Title'], [class*='title']");
     let mut seen_links = HashSet::new();
-    let re_jobs = Regex::new(r"/jobs/[a-zA-Z0-9]").unwrap();
+    let re_jobs = regex!(r"/jobs/[a-zA-Z0-9]");
 
-    for link_elem in fragment.select(&link_selector) {
+    for link_elem in fragment.select(link_selector) {
         let mut link = link_elem.value().attr("href").unwrap_or("").to_string();
         if link.contains("/explore") || !re_jobs.is_match(&link) {
             continue;
         }
 
-        let title_selector = Selector::parse("h2, h3, h4, [class*='Title'], [class*='title']").unwrap();
-        let title = link_elem.select(&title_selector).next()
+        let title = link_elem.select(title_selector).next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_else(|| link_elem.text().collect::<Vec<_>>().join("").trim().to_string());
 
@@ -1114,14 +1126,14 @@ fn parse_glints(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
 fn parse_generic(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
     let mut jobs = Vec::new();
     let fragment = Html::parse_fragment(html);
-    let card_selector = Selector::parse("article, .job, .vacancy, .listing, li[class*='job']").unwrap();
-    let title_selector = Selector::parse("h2, h3, h4").unwrap();
-    let link_selector = Selector::parse("a[href*='/job/'], a[href*='/vacancy/'], a[href*='/career/']").unwrap();
-    let company_selector = Selector::parse("[class*='company'], [itemprop='hiringOrganization']").unwrap();
-    let location_selector = Selector::parse("[class*='location'], [itemprop='jobLocation']").unwrap();
+    let card_selector = selector!("article, .job, .vacancy, .listing, li[class*='job']");
+    let title_selector = selector!("h2, h3, h4");
+    let link_selector = selector!("a[href*='/job/'], a[href*='/vacancy/'], a[href*='/career/']");
+    let company_selector = selector!("[class*='company'], [itemprop='hiringOrganization']");
+    let location_selector = selector!("[class*='location'], [itemprop='jobLocation']");
 
-    for card in fragment.select(&card_selector) {
-        let title = card.select(&title_selector)
+    for card in fragment.select(card_selector) {
+        let title = card.select(title_selector)
             .next()
             .map(|el| el.text().collect::<Vec<_>>().join("").trim().to_string())
             .unwrap_or_default();
@@ -1130,7 +1142,7 @@ fn parse_generic(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let link = card.select(&link_selector)
+        let link = card.select(link_selector)
             .next()
             .and_then(|el| el.value().attr("href"))
             .unwrap_or("")
@@ -1140,8 +1152,8 @@ fn parse_generic(html: &str, _base_url: &str) -> Vec<ScrapedJob> {
             continue;
         }
 
-        let company = select_first_text(&card, &company_selector).unwrap_or_else(|| "Unknown Company".to_string());
-        let location = select_first_text(&card, &location_selector).unwrap_or_default();
+        let company = select_first_text(&card, company_selector).unwrap_or_else(|| "Unknown Company".to_string());
+        let location = select_first_text(&card, location_selector).unwrap_or_default();
 
         jobs.push(ScrapedJob::new(
             title,
@@ -1181,13 +1193,7 @@ pub fn is_indeed(url: &str) -> bool {
 
 /// Fetch a page through ScrapingAnt API proxy
 async fn fetch_page_via_proxy(url: &str, api_key: &str) -> Option<String> {
-    let client = match build_reqwest_client() {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to build reqwest client for proxy: {}", e);
-            return None;
-        }
-    };
+    let client = http_client();
 
     let encoded_url = urlencoding::encode(url);
     let proxy_url = format!(
@@ -1229,13 +1235,7 @@ async fn fetch_page_via_proxy(url: &str, api_key: &str) -> Option<String> {
 
 /// Fetch a page through ZenRows API proxy (with js_render and premium_proxy to bypass Cloudflare)
 async fn fetch_page_via_zenrows(url: &str, api_key: &str) -> Option<String> {
-    let client = match build_reqwest_client() {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to build reqwest client for ZenRows: {}", e);
-            return None;
-        }
-    };
+    let client = http_client();
 
     let encoded_url = urlencoding::encode(url);
     let zenrows_url = format!(
@@ -1277,10 +1277,22 @@ async fn fetch_page_via_zenrows(url: &str, api_key: &str) -> Option<String> {
 
 // ============== CRAWLER EXECUTION ==============
 
+/// Normalize monitored URLs so equivalent URLs (e.g. jobstreet.co.id -> id.jobstreet.com)
+/// share a single deduplicated scrape.
+pub fn normalize_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.contains("jobstreet.co.id") {
+        trimmed
+            .replace("www.jobstreet.co.id", "id.jobstreet.com")
+            .replace("jobstreet.co.id", "id.jobstreet.com")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub async fn scrape_job_listings(url: &str, proxy_api_key: Option<&str>, zenrows_api_key: Option<&str>) -> Vec<ScrapedJob> {
-    let mut normalized_url = url.to_string();
-    if url.contains("jobstreet.co.id") {
-        normalized_url = url.replace("www.jobstreet.co.id", "id.jobstreet.com").replace("jobstreet.co.id", "id.jobstreet.com");
+    let normalized_url = normalize_url(url);
+    if normalized_url != url.trim() {
         info!("Normalized Jobstreet URL: {} -> {}", url, normalized_url);
     }
 
@@ -1364,7 +1376,7 @@ pub async fn scrape_job_listings(url: &str, proxy_api_key: Option<&str>, zenrows
 
 pub async fn parse_rss_jobs(rss_url: &str) -> Result<Vec<ScrapedJob>, String> {
     info!("Parsing RSS URL: {}", rss_url);
-    let client = build_reqwest_client().map_err(|e| e.to_string())?;
+    let client = http_client();
     let resp = client.get(rss_url).send().await.map_err(|e| e.to_string())?;
     
     if !resp.status().is_success() {
