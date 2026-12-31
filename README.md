@@ -80,17 +80,21 @@ The project includes a multi-stage `Dockerfile` that builds a highly secure and 
 docker build -t career-bot .
 ```
 
-### 2. Run Container with Volume Persistence
-To ensure that your SQLite database (`scout.db`) and logs are preserved across updates, mount the `data` and `logs` directories:
+### 2. Run Container with Volume Persistence & Log Rotation
+To ensure that your SQLite database (`scout.db`) is preserved across updates and container logs never fill up small VMs (e.g., `e2-micro`), mount the `data` directory and cap Docker's log size (max 30 MB total):
 ```bash
 docker run -d \
   --name career-scout-running \
   --restart always \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
   --env-file .env \
   -v "$(pwd)/data:/app/data" \
   -v "$(pwd)/logs:/app/logs" \
   career-bot
 ```
+
+> Tip: After rebuilding the Docker image, periodically run `docker image prune -f` (or `docker builder prune -f`) to clear old build layers on small-disk VMs.
 
 ---
 

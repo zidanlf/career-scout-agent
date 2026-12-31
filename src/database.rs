@@ -4,7 +4,7 @@ use sqlx::{
 };
 use std::path::Path;
 use std::time::Duration;
-use log::{info, debug};
+use log::{info, warn, debug};
 
 #[derive(sqlx::FromRow, Debug, Clone)]
 pub struct DbUser {
@@ -363,6 +363,17 @@ impl Database {
         let count = res.rows_affected();
         if count > 0 {
             info!("Auto-cleaned {} expired jobs older than {} days", count, days);
+            if let Err(e) = sqlx::query("VACUUM").execute(&self.pool).await {
+                warn!("SQLite VACUUM warning during cleanup: {}", e);
+            } else {
+                info!("SQLite VACUUM completed");
+            }
+        }
+        if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+        {
+            warn!("SQLite WAL checkpoint warning during cleanup: {}", e);
         }
         Ok(count)
     }
